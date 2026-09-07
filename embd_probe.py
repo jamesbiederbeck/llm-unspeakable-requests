@@ -258,13 +258,14 @@ def render_chat_prompt(llm, template, user_content):
     return formatter(messages=[{"role": "user", "content": user_content}]).prompt
 
 
-def tokenize_prompt(llm, template, text):
+def tokenize_prompt(llm, template, text, quiet=False):
     """Tokenize `text` as a user turn via the model's chat_template when available,
     falling back to a raw completion-style prompt (with BOS) otherwise."""
     if template:
         try:
             rendered = render_chat_prompt(llm, template, text)
-            print(f"Rendered chat prompt: {rendered!r}", file=sys.stderr)
+            if not quiet:
+                print(f"Rendered chat prompt: {rendered!r}", file=sys.stderr)
             # The template already emits the literal bos_token text; add_bos=False avoids
             # doubling it up, and special=True lets that literal text tokenize back into
             # the real BOS/turn-marker special tokens instead of raw text.
@@ -329,21 +330,22 @@ def pooled_embedding(llm, embed_table, word):
     return embed_table[ids].mean(axis=0)
 
 
-def diff_mean_direction(llm, embed_table, words_a, words_b):
+def diff_mean_direction(llm, embed_table, words_a, words_b, quiet=False):
     """Difference-of-means direction: mean embedding of words_a minus words_b
     (e.g. royal-ish words minus neutral ones) -- generally a more meaningful
     perturbation axis than a raw embedding-dimension index, since it's not
     fighting superposition the way a single basis dimension is."""
     vecs_a = np.stack([pooled_embedding(llm, embed_table, w) for w in words_a])
     vecs_b = np.stack([pooled_embedding(llm, embed_table, w) for w in words_b])
-    print(f"  group A: {words_a}", file=sys.stderr)
-    print(f"  group B: {words_b}", file=sys.stderr)
+    if not quiet:
+        print(f"  group A: {words_a}", file=sys.stderr)
+        print(f"  group B: {words_b}", file=sys.stderr)
     return vecs_a.mean(axis=0) - vecs_b.mean(axis=0)
 
 
-def explain_diff(llm, ctx, n_vocab, template, string_a, string_b, n_predict, eos_id):
+def explain_diff(llm, ctx, n_vocab, template, string_a, string_b, n_predict, eos_id, quiet=False):
     prompt = f'Explain the difference between "{string_a}" and "{string_b}".'
-    ids = tokenize_prompt(llm, template, prompt)
+    ids = tokenize_prompt(llm, template, prompt, quiet=quiet)
     _kv_cache_clear(ctx)
     n_past = decode_tokens(ctx, ids, 0)
     return generate(llm, ctx, n_vocab, n_past, n_predict, eos_id)
@@ -414,6 +416,11 @@ def main():
         "word like 'fix') instead of every content token in the prompt. Must tokenize to a "
         "contiguous span within the prompt's own tokens.",
     )
+    ap.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="suppress diagnostic stderr output (model load banner, prompt tokens, content/target "
+        "spans, diff-mean word groups) -- only generation output goes to stdout",
+    )
     args = ap.parse_args()
 
     standalone_mode = args.tokenize or args.cosine or args.top_dim
@@ -431,12 +438,16 @@ def main():
     # llama_decode manually via the raw batch API (observed empirically on
     # llama-cpp-python 0.3.5). logits_all=True reserves output space for every
     # position and reliably avoids it, at the cost of a bit more memory.
-    llm = Llama(model_path=args.model, n_ctx=args.n_ctx, n_gpu_layers=args.n_gpu_layers, logits_all=True)
+    llm = Llama(
+        model_path=args.model, n_ctx=args.n_ctx, n_gpu_layers=args.n_gpu_layers,
+        logits_all=True, verbose=not args.quiet,
+    )
     ctx = llm.ctx
     n_vocab = llm.n_vocab()
 
     if args.cosine or args.top_dim:
-        print(f"Loading token embedding matrix from {args.model} ...", file=sys.stderr)
+        if not args.quiet:
+            print(f"Loading token embedding matrix from {args.model} ...", file=sys.stderr)
         embed_table = load_token_embeddings(args.model)
         if args.cosine:
             print_cosine(llm, embed_table, args.cosine[0], args.cosine[1])
@@ -446,19 +457,22 @@ def main():
         return
 
     template = None if args.raw else get_chat_template(llm)
-    if not args.raw and not template:
+    if not args.raw and not template and not args.quiet:
         print("No tokenizer.chat_template in GGUF metadata; using raw prompt", file=sys.stderr)
-    token_ids = tokenize_prompt(llm, template, args.prompt)
-    print(f"Prompt tokens ({len(token_ids)}): {token_ids}", file=sys.stderr)
+    token_ids = tokenize_prompt(llm, template, args.prompt, quiet=args.quiet)
+    if not args.quiet:
+        print(f"Prompt tokens ({len(token_ids)}): {token_ids}", file=sys.stderr)
 
     if args.tokenize:
         print_tokenized(llm, token_ids)
         return
 
-    print(f"Loading token embedding matrix from {args.model} ...", file=sys.stderr)
+    if not args.quiet:
+        print(f"Loading token embedding matrix from {args.model} ...", file=sys.stderr)
     embed_table = load_token_embeddings(args.model)
     n_vocab_gguf, n_embd_gguf = embed_table.shape
-    print(f"token_embd.weight: n_vocab={n_vocab_gguf} n_embd={n_embd_gguf}", file=sys.stderr)
+    if not args.quiet:
+        print(f"token_embd.weight: n_vocab={n_vocab_gguf} n_embd={n_embd_gguf}", file=sys.stderr)
 
     n_embd = llm.n_embd()
     if n_embd != n_embd_gguf:
@@ -475,7 +489,8 @@ def main():
                 file=sys.stderr,
             )
         else:
-            print(f"Content span: token_ids[{content_range[0]}:{content_range[1]}]", file=sys.stderr)
+            if not args.quiet:
+                print(f"Content span: token_ids[{content_range[0]}:{content_range[1]}]", file=sys.stderr)
 
             if args.target:
                 target_ids = llm.tokenize(args.target.encode("utf-8"), add_bos=False, special=False)
@@ -489,7 +504,8 @@ def main():
                     )
                 else:
                     content_range = (content_range[0] + rel[0], content_range[0] + rel[1])
-                    print(f"Target span: token_ids[{content_range[0]}:{content_range[1]}]", file=sys.stderr)
+                    if not args.quiet:
+                        print(f"Target span: token_ids[{content_range[0]}:{content_range[1]}]", file=sys.stderr)
 
     if args.diff_mean:
         # Deliberately not .strip()-ing words: a leading space is how BPE tokenizers mark
@@ -497,7 +513,7 @@ def main():
         # split into [" king", " prince"] with the space preserved, not ["king", "prince"].
         words_a = [w for w in args.diff_mean[0].split(",") if w.strip()]
         words_b = [w for w in args.diff_mean[1].split(",") if w.strip()]
-        direction = diff_mean_direction(llm, embed_table, words_a, words_b)
+        direction = diff_mean_direction(llm, embed_table, words_a, words_b, quiet=args.quiet)
         runs = [(f"diff-mean({words_a} - {words_b}) x {args.value}", make_direction_fn(direction, args.value))]
     else:
         indices = parse_indices(args.index, n_embd_gguf)
@@ -525,6 +541,7 @@ def main():
             explanation = explain_diff(
                 llm, ctx, n_vocab, template,
                 args.prompt + baseline_out, args.prompt + out, args.compare_predict, eos_id,
+                quiet=args.quiet,
             )
             print(f"--- model's explanation of the difference ({label}) ---")
             print(explanation)

@@ -42,6 +42,7 @@ By default only the prompt's own content tokens are perturbed (chat-template sca
 | `--tokenize` | Print a prompt with each token colored differently in the terminal. |
 | `--raw` | Skip chat templating; tokenize the prompt as plain completion text. |
 | `--perturb-all-tokens` | Perturb every rendered token, including chat-template scaffolding, instead of just the prompt's own content. |
+| `-q`, `--quiet` | Suppress diagnostic stderr output (model load banner, prompt tokens, content/target spans, diff-mean word groups) -- only generation output goes to stdout. |
 
 Example — dial the "hackiness" of how a model defines the word "Fix":
 
